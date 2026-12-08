@@ -1,0 +1,10 @@
+venv/
+data/
+__pycache__/
+*.pyc
+*.xlsx
+*.zip
+load_master_data.py
+.git/
+
+.streamlit/secrets.toml

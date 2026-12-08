@@ -1,22 +1,23 @@
 
 import database
+from questions import PM_QUESTIONS, PROJECT_QUESTIONS
+
+
+def is_blank(value):
+    return value is None or str(value).strip() == ""
 
 
 def validate_submission(pm_responses, project_responses):
-    """Validate the questionnaire before saving."""
+    """Validate the questionnaire before saving, using questions.py."""
 
     errors = []
 
-    # Validate PM-level responses
-    if not pm_responses.get("overall_workload"):
-        errors.append("Please select your overall workload.")
+    # PM-level required questions
+    for question in PM_QUESTIONS:
+        if question["required"] and is_blank(pm_responses.get(question["key"])):
+            errors.append(f"Please answer: {question['title']}")
 
-    # cross_project_challenges is an optional text box
-
-    if not pm_responses.get("leadership_support"):
-        errors.append("Please specify whether leadership support is required.")
-
-    # Validate project-level responses
+    # Project-level required questions
     if not project_responses:
         errors.append("No project responses found.")
 
@@ -24,20 +25,10 @@ def validate_submission(pm_responses, project_responses):
 
         project_name = responses.get("project_name", project_id)
 
-        required_fields = {
-            "delivery_health": "Overall delivery health",
-            "team_size": "Team size",
-            "agile_ceremonies": "Agile ceremonies"
-            # major_challenges is an optional text box
-        }
-
-        for field, label in required_fields.items():
-
-            value = responses.get(field)
-
-            if value is None or str(value).strip() == "":
+        for question in PROJECT_QUESTIONS:
+            if question["required"] and is_blank(responses.get(question["key"])):
                 errors.append(
-                    f"{project_name}: Please complete '{label}'."
+                    f"{project_name}: Please answer '{question['title']}'"
                 )
 
     return errors
@@ -49,8 +40,8 @@ def submit_questionnaire(pm_id, pm_responses, project_responses):
 
     Returns:
         success (bool)
-        submission_id (int or None)
-        message (str)
+        submission_id (str or None)
+        message (str or list of errors)
     """
 
     if not pm_id:

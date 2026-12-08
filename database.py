@@ -1,253 +1,246 @@
 
-import sqlite3
 import json
-from pathlib import Path
-from datetime import datetime
+import uuid
+from datetime import datetime, timezone
+
+import streamlit as st
+from google.cloud import bigquery
+
+from config import CACHE_TTL_SECONDS, DATASET, PROJECT_ID
+from questions import PM_QUESTIONS, PROJECT_QUESTIONS, response_columns
+
+PMS_TABLE = f"{PROJECT_ID}.{DATASET}.pms"
+PROJECTS_TABLE = f"{PROJECT_ID}.{DATASET}.projects"
+RESPONSES_TABLE = f"{PROJECT_ID}.{DATASET}.responses"
+
+_client = None
 
 
-# Database location
-BASE_DIR = Path(__file__).resolve().parent
-DATA_DIR = BASE_DIR / "data"
-DB_PATH = DATA_DIR / "assessment.db"
+def get_client():
+    """Create the BigQuery client once and reuse it."""
+    global _client
+    if _client is None:
+        _client = bigquery.Client(project=PROJECT_ID)
+    return _client
 
 
-def get_connection():
-    """Create and return a database connection."""
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-
-    return conn
+def run_query(query, parameters=None):
+    """Run a query and return rows as plain dicts."""
+    job_config = bigquery.QueryJobConfig(query_parameters=parameters or [])
+    rows = get_client().query(query, job_config=job_config).result()
+    return [dict(row.items()) for row in rows]
 
 
-def create_tables():
-    """Create all required database tables."""
+@st.cache_resource
+def initialize_database():
+    """
+    Runs once per app start. Adds any question from questions.py that is
+    missing from the responses table, so new questions need no manual
+    ALTER TABLE. The tables themselves are created in the BigQuery console
+    and filled by load_master_data.py.
+    """
 
-    conn = get_connection()
-    cursor = conn.cursor()
+    existing = {
+        field.name
+        for field in get_client().get_table(RESPONSES_TABLE).schema
+    }
 
-    # PM Master
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS PMs (
-            pm_id TEXT PRIMARY KEY,
-            pm_name TEXT NOT NULL,
-            email TEXT NOT NULL,
-            vertical TEXT
-        )
-    """)
-
-    # Project Master
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS Projects (
-            project_id TEXT PRIMARY KEY,
-            project_name TEXT NOT NULL,
-            project_description TEXT,
-            project_status TEXT DEFAULT 'Active',
-            start_date TEXT
-        )
-    """)
-
-    # PM and Project Mapping
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS PM_Project_Mapping (
-            pm_id TEXT,
-            project_id TEXT,
-            PRIMARY KEY (pm_id, project_id),
-            FOREIGN KEY (pm_id) REFERENCES PMs(pm_id),
-            FOREIGN KEY (project_id) REFERENCES Projects(project_id)
-        )
-    """)
-
-    # Questionnaire Submissions
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS Submissions (
-            submission_id INTEGER PRIMARY KEY AUTOINCREMENT,
-            pm_id TEXT NOT NULL,
-            pm_responses TEXT NOT NULL,
-            project_responses TEXT NOT NULL,
-            submitted_at TEXT NOT NULL,
-            FOREIGN KEY (pm_id) REFERENCES PMs(pm_id)
-        )
-    """)
-
-    conn.commit()
-    conn.close()
+    for column in response_columns():
+        if column not in existing:
+            get_client().query(
+                f"ALTER TABLE `{RESPONSES_TABLE}` "
+                f"ADD COLUMN IF NOT EXISTS {column} STRING"
+            ).result()
 
 
-def insert_sample_data():
-    """Insert dummy PMs, projects and their mappings."""
-
-    conn = get_connection()
-    cursor = conn.cursor()
-
-    # Sample PMs
-    pms = [
-        ("PM001", "Yash B", "yashb@example.com", "Data Engineering"),
-        ("PM002", "test", "test@example.com", "Analytics"),
-        ("PM003", "ved", "ved@example.com", "Cloud Solutions")
-    ]
-
-    cursor.executemany("""
-        INSERT OR IGNORE INTO PMs
-        (pm_id, pm_name, email, vertical)
-        VALUES (?, ?, ?, ?)
-    """, pms)
-
-    # Sample Projects
-    projects = [
-        ("PR001", "ETL Modernization",
-         "Modernization of legacy ETL pipelines",
-         "Active", "2025-06-01"),
-
-        ("PR002", "Data Migration",
-         "Migration of on-premise data to cloud",
-         "Active", "2025-08-15"),
-
-        ("PR003", "Customer Analytics",
-         "Development of customer analytics platform",
-         "Active", "2025-09-01"),
-
-        ("PR004", "Cloud Data Platform",
-         "Building a centralized cloud data platform",
-         "Active", "2025-10-01"),
-
-        ("PR005", "Reporting Automation",
-         "Automating enterprise reporting workflows",
-         "Active", "2025-11-01")
-    ]
-
-    cursor.executemany("""
-        INSERT OR IGNORE INTO Projects
-        (project_id, project_name, project_description,
-         project_status, start_date)
-        VALUES (?, ?, ?, ?, ?)
-    """, projects)
-
-    # PM-to-Project Mapping
-    mappings = [
-        ("PM001", "PR001"),
-        ("PM001", "PR002"),
-        ("PM002", "PR003"),
-        ("PM002", "PR004"),
-        ("PM002", "PR005"),
-        ("PM003", "PR001"),
-        ("PM003", "PR005")
-    ]
-
-    cursor.executemany("""
-        INSERT OR IGNORE INTO PM_Project_Mapping
-        (pm_id, project_id)
-        VALUES (?, ?)
-    """, mappings)
-
-    conn.commit()
-    conn.close()
-
-
+@st.cache_data(ttl=CACHE_TTL_SECONDS, show_spinner=False)
 def get_all_pms():
     """Retrieve all PM records."""
 
-    conn = get_connection()
+    return run_query(f"""
+        SELECT
+            pm_id,
+            pm_name,
+            COALESCE(pm_email, '') AS email,
+            vertical
+        FROM `{PMS_TABLE}`
+        ORDER BY pm_name
+    """)
 
-    rows = conn.execute("""
-        SELECT * FROM PMs ORDER BY pm_name
-    """).fetchall()
 
-    conn.close()
-
-    return [dict(row) for row in rows]
-
-
+@st.cache_data(ttl=CACHE_TTL_SECONDS, show_spinner=False)
 def get_pm_details(pm_id):
     """Retrieve details for a specific PM."""
 
-    conn = get_connection()
+    rows = run_query(f"""
+        SELECT
+            pm_id,
+            pm_name,
+            COALESCE(pm_email, '') AS email,
+            vertical
+        FROM `{PMS_TABLE}`
+        WHERE pm_id = @pm_id
+    """, [bigquery.ScalarQueryParameter("pm_id", "STRING", pm_id)])
 
-    row = conn.execute("""
-        SELECT * FROM PMs WHERE pm_id = ?
-    """, (pm_id,)).fetchone()
-
-    conn.close()
-
-    return dict(row) if row else None
+    return rows[0] if rows else None
 
 
+@st.cache_data(ttl=CACHE_TTL_SECONDS, show_spinner=False)
 def get_pm_projects(pm_id):
     """Retrieve all active projects assigned to a PM."""
 
-    conn = get_connection()
+    return run_query(f"""
+        SELECT
+            project_code AS project_id,
+            project_name,
+            CONCAT('Customer: ', customer_name) AS project_description,
+            start_date
+        FROM `{PROJECTS_TABLE}`
+        WHERE pm_id = @pm_id
+          AND status = 'Active'
+        ORDER BY project_name
+    """, [bigquery.ScalarQueryParameter("pm_id", "STRING", pm_id)])
 
-    rows = conn.execute("""
-        SELECT p.*
-        FROM Projects p
-        INNER JOIN PM_Project_Mapping m
-            ON p.project_id = m.project_id
-        WHERE m.pm_id = ?
-          AND p.project_status = 'Active'
-        ORDER BY p.project_name
-    """, (pm_id,)).fetchall()
 
-    conn.close()
+@st.cache_data(ttl=CACHE_TTL_SECONDS, show_spinner=False)
+def get_pm_by_email(email):
+    """Find the PM whose work email matches the signed-in user."""
 
-    return [dict(row) for row in rows]
+    if not email:
+        return None
+
+    rows = run_query(f"""
+        SELECT
+            pm_id,
+            pm_name,
+            COALESCE(pm_email, '') AS email,
+            vertical
+        FROM `{PMS_TABLE}`
+        WHERE LOWER(pm_email) = @email
+    """, [bigquery.ScalarQueryParameter("email", "STRING", email.lower())])
+
+    return rows[0] if rows else None
+
+
+def to_text(value):
+    """Store every answer as text (None stays empty)."""
+    return None if value is None else str(value)
 
 
 def save_submission(pm_id, pm_responses, project_responses):
-    """Save a completed questionnaire submission."""
+    """
+    Save a completed questionnaire.
+    One row is written per project, with the PM-level answers repeated.
+    Returns the new submission id.
+    """
 
-    conn = get_connection()
+    submission_id = str(uuid.uuid4())
+    submitted_at = datetime.now(timezone.utc).isoformat()
 
-    cursor = conn.cursor()
+    rows = []
 
-    cursor.execute("""
-        INSERT INTO Submissions (
-            pm_id,
-            pm_responses,
-            project_responses,
-            submitted_at
-        )
-        VALUES (?, ?, ?, ?)
-    """, (
-        pm_id,
-        json.dumps(pm_responses),
-        json.dumps(project_responses),
-        datetime.now().isoformat(timespec="seconds")
-    ))
+    for project_code, responses in project_responses.items():
 
-    submission_id = cursor.lastrowid
+        row = {
+            "submission_id": submission_id,
+            "submitted_at": submitted_at,
+            "pm_id": pm_id,
+            "project_code": project_code,
+        }
 
-    conn.commit()
-    conn.close()
+        for question in PM_QUESTIONS:
+            row[question["key"]] = to_text(pm_responses.get(question["key"]))
+
+        for question in PROJECT_QUESTIONS:
+            row[question["key"]] = to_text(responses.get(question["key"]))
+
+        rows.append(row)
+
+    # Columns come from questions.py, so the schema always matches the form
+    schema = [
+        bigquery.SchemaField("submission_id", "STRING", mode="REQUIRED"),
+        bigquery.SchemaField("submitted_at", "TIMESTAMP"),
+        bigquery.SchemaField("pm_id", "STRING"),
+        bigquery.SchemaField("project_code", "STRING"),
+    ] + [
+        bigquery.SchemaField(column, "STRING")
+        for column in response_columns()
+    ]
+
+    # Load job (not streaming insert), so rows can be edited or deleted
+    # right after saving. Raises an error if the load fails.
+    job_config = bigquery.LoadJobConfig(
+        schema=schema,
+        write_disposition=bigquery.WriteDisposition.WRITE_APPEND,
+    )
+
+    job = get_client().load_table_from_json(
+        rows, RESPONSES_TABLE, job_config=job_config
+    )
+    job.result()
+
+    # New data was written, so drop cached reads (Admin View included)
+    st.cache_data.clear()
 
     return submission_id
 
 
+@st.cache_data(ttl=CACHE_TTL_SECONDS, show_spinner=False)
 def get_all_submissions():
-    """Retrieve all questionnaire submissions."""
+    """
+    Retrieve all submissions in the shape the admin view expects:
+    one dict per submission, with the answers as JSON strings.
+    """
 
-    conn = get_connection()
+    answer_columns = ", ".join(f"r.{column}" for column in response_columns())
 
-    rows = conn.execute("""
+    rows = run_query(f"""
         SELECT
-            s.submission_id,
-            s.pm_id,
-            p.pm_name,
-            p.email,
-            s.pm_responses,
-            s.project_responses,
-            s.submitted_at
-        FROM Submissions s
-        INNER JOIN PMs p ON s.pm_id = p.pm_id
-        ORDER BY s.submitted_at DESC
-    """).fetchall()
+            r.submission_id,
+            r.submitted_at,
+            r.pm_id,
+            COALESCE(p.pm_name, '') AS pm_name,
+            COALESCE(p.pm_email, '') AS email,
+            r.project_code,
+            COALESCE(pr.project_name, r.project_code) AS project_name,
+            {answer_columns}
+        FROM `{RESPONSES_TABLE}` AS r
+        LEFT JOIN `{PMS_TABLE}` AS p ON r.pm_id = p.pm_id
+        LEFT JOIN `{PROJECTS_TABLE}` AS pr ON r.project_code = pr.project_code
+        ORDER BY r.submitted_at DESC
+    """)
 
-    conn.close()
+    pm_keys = [question["key"] for question in PM_QUESTIONS]
+    project_keys = [question["key"] for question in PROJECT_QUESTIONS]
 
-    return [dict(row) for row in rows]
+    submissions = {}
 
+    for row in rows:
+        sid = row["submission_id"]
 
-# Initialize database and sample data
-def initialize_database():
-    create_tables()
-    insert_sample_data()
+        if sid not in submissions:
+            submissions[sid] = {
+                "submission_id": sid,
+                "pm_id": row["pm_id"],
+                "pm_name": row["pm_name"],
+                "email": row["email"],
+                "submitted_at": str(row["submitted_at"]),
+                "pm_responses": {key: row[key] for key in pm_keys},
+                "project_responses": {},
+            }
+
+        project_entry = {"project_name": row["project_name"]}
+        project_entry.update({key: row[key] for key in project_keys})
+
+        submissions[sid]["project_responses"][row["project_code"]] = project_entry
+
+    result = []
+
+    for submission in submissions.values():
+        submission["pm_responses"] = json.dumps(submission["pm_responses"])
+        submission["project_responses"] = json.dumps(
+            submission["project_responses"]
+        )
+        result.append(submission)
+
+    return result

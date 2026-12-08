@@ -1,17 +1,13 @@
 
 import json
-import os
 import streamlit as st
 
 import database
 import project_service
 import submission_service
 import email_service
-
-
-# Admin recipient for submission emails. Hidden from project managers.
-# Override with the ADMIN_EMAIL environment variable if needed.
-ADMIN_EMAIL = os.getenv("ADMIN_EMAIL", "yashb@example.com")
+from config import ADMIN_EMAIL, ADMIN_EMAILS
+from questions import PM_QUESTIONS, PROJECT_QUESTIONS
 
 
 # --------------------------------------------------
@@ -259,7 +255,7 @@ database.initialize_database()
 # --------------------------------------------------
 
 def choice_question(title, options, key):
-    """Render a required dropdown question (Google Forms 'Choose')."""
+    """Render a dropdown question (Google Forms 'Choose')."""
 
     st.markdown(f"**{title}**")
 
@@ -284,6 +280,39 @@ def optional_text_question(title, key, placeholder="Your answer (optional)"):
         height=90,
         label_visibility="collapsed"
     )
+
+
+def render_question(question, key_suffix=""):
+    """Draw one question from questions.py and return the answer."""
+
+    title = question["title"]
+    key = question["key"] + key_suffix
+
+    if question["type"] == "choice":
+        return choice_question(title, [""] + question["options"], key)
+
+    if question["type"] == "text":
+        return optional_text_question(title, key)
+
+    if question["type"] == "number":
+        return st.number_input(
+            title,
+            min_value=question["min"],
+            max_value=question["max"],
+            value=question["default"],
+            key=key
+        )
+
+    raise ValueError(f"Unknown question type: {question['type']}")
+
+
+def clean_answers(answers):
+    """Trim spaces from text answers. Other answers are kept as they are."""
+
+    return {
+        key: value.strip() if isinstance(value, str) else value
+        for key, value in answers.items()
+    }
 
 
 def display_admin_view():
@@ -342,13 +371,59 @@ def display_admin_view():
 
 
 # --------------------------------------------------
-# MAIN APPLICATION TABS
+# SIGN-IN (Microsoft Entra ID)
+# Fails closed: no sign-in settings, no access.
 # --------------------------------------------------
 
-assessment_tab, admin_tab = st.tabs([
-    "PM Assessment",
-    "Admin View"
-])
+if "auth" not in st.secrets:
+    st.error(
+        "Sign-in is not configured yet. The app owner needs to add the "
+        "Microsoft sign-in settings."
+    )
+    st.stop()
+
+if not st.user.is_logged_in:
+
+    st.markdown("### Sign in with your work Microsoft account")
+
+    st.button(
+        "Sign in with Microsoft",
+        type="primary",
+        on_click=st.login,
+        args=("microsoft",)
+    )
+
+    st.stop()
+
+user_email = (st.user.email or "").strip().lower()
+is_admin = user_email in {email.lower() for email in ADMIN_EMAILS}
+current_pm = database.get_pm_by_email(user_email)
+
+with st.sidebar:
+    st.caption(f"Signed in as {user_email}")
+    st.button("Sign out", on_click=st.logout)
+
+if current_pm is None:
+    st.error(
+        f"{user_email} is not in the project manager list. "
+        "Ask the assessment owner to add your email."
+    )
+    st.stop()
+
+
+# --------------------------------------------------
+# MAIN APPLICATION TABS
+# Admin View only appears for emails in ADMIN_EMAILS
+# --------------------------------------------------
+
+if is_admin:
+    assessment_tab, admin_tab = st.tabs([
+        "PM Assessment",
+        "Admin View"
+    ])
+else:
+    assessment_tab = st.container()
+    admin_tab = None
 
 
 # ==================================================
@@ -371,30 +446,15 @@ with assessment_tab:
             """
             <div class="gf-header">
                 <h1>Agile COE - Project Assessment</h1>
-                
+                <p>Project Manager Questionnaire. Dropdown questions are
+                required; text questions marked optional can be skipped.</p>
             </div>
             """,
             unsafe_allow_html=True
         )
 
-        # --------------------------------------------
-        # PM SELECTION (identifies who is filling in)
-        # --------------------------------------------
-
-        with st.container(border=True):
-
-            st.markdown("**Select your name**")
-
-            selected_pm = st.selectbox(
-                "Project Manager",
-                options=pms,
-                format_func=lambda pm: (
-                    f"{pm['pm_name']} ({pm['pm_id']})"
-                ),
-                label_visibility="collapsed"
-            )
-
-        pm_id = selected_pm["pm_id"]
+        # The PM is identified by their signed-in email (no dropdown)
+        pm_id = current_pm["pm_id"]
 
         dashboard = project_service.get_pm_dashboard_data(pm_id)
 
@@ -424,7 +484,7 @@ with assessment_tab:
             else:
 
                 # ----------------------------------------
-                # QUESTIONNAIRE FORM
+                # QUESTIONNAIRE (questions come from questions.py)
                 # ----------------------------------------
 
                 # Plain container (not st.form), so every answer change
@@ -441,30 +501,15 @@ with assessment_tab:
                         unsafe_allow_html=True
                     )
 
-                    with st.container(border=True):
+                    pm_answers = {}
 
-                        overall_workload = choice_question(
-                            "How would you describe your overall workload?",
-                            ["", "Manageable", "High",
-                             "Very High", "Unsustainable"],
-                            key="overall_workload"
-                        )
+                    for question in PM_QUESTIONS:
 
-                    with st.container(border=True):
+                        with st.container(border=True):
 
-                        cross_project_challenges = optional_text_question(
-                            "What are the common challenges across "
-                            "your projects? (optional)",
-                            key="cross_project_challenges"
-                        )
-
-                    with st.container(border=True):
-
-                        leadership_support = choice_question(
-                            "Do you require any leadership support?",
-                            ["", "Yes", "No"],
-                            key="leadership_support"
-                        )
+                            pm_answers[question["key"]] = render_question(
+                                question
+                            )
 
                     # ====================================
                     # PROJECT-LEVEL QUESTIONS (one tab each)
@@ -496,58 +541,21 @@ with assessment_tab:
                                 unsafe_allow_html=True
                             )
 
-                            with st.container(border=True):
+                            answers = {"project_name": project["project_name"]}
 
-                                delivery_health = choice_question(
-                                    "What is the overall delivery health?",
-                                    ["", "Green", "Amber", "Red"],
-                                    key=f"health_{project_id}"
-                                )
+                            for question in PROJECT_QUESTIONS:
 
-                            with st.container(border=True):
+                                with st.container(border=True):
 
-                                team_size = st.number_input(
-                                    "How many active team members are "
-                                    "currently working on this project?",
-                                    min_value=1,
-                                    max_value=500,
-                                    value=1,
-                                    key=f"team_{project_id}"
-                                )
+                                    answers[question["key"]] = render_question(
+                                        question,
+                                        key_suffix=f"_{project_id}"
+                                    )
 
-                            with st.container(border=True):
-
-                                agile_ceremonies = choice_question(
-                                    "How regularly are Agile ceremonies "
-                                    "conducted?",
-                                    [
-                                        "",
-                                        "All ceremonies conducted regularly",
-                                        "Most ceremonies conducted",
-                                        "Some ceremonies conducted",
-                                        "Ceremonies rarely conducted"
-                                    ],
-                                    key=f"ceremonies_{project_id}"
-                                )
-
-                            with st.container(border=True):
-
-                                major_challenges = optional_text_question(
-                                    "What are the major challenges in "
-                                    "this project? (optional)",
-                                    key=f"challenges_{project_id}"
-                                )
-
-                        project_widget_data[project_id] = {
-                            "project_name": project["project_name"],
-                            "delivery_health": delivery_health,
-                            "team_size": team_size,
-                            "agile_ceremonies": agile_ceremonies,
-                            "major_challenges": major_challenges.strip()
-                        }
+                        project_widget_data[project_id] = answers
 
                     # ====================================
-                    # ADMIN EMAIL
+                    # SUBMIT
                     # ====================================
 
                     submit_button = st.button(
@@ -555,21 +563,14 @@ with assessment_tab:
                         type="primary"
                     )
 
-                    # ====================================
-                    # SUBMISSION PROCESSING
-                    # ====================================
-
                     if submit_button:
 
-                        pm_responses = {
-                            "overall_workload": overall_workload,
-                            "cross_project_challenges": (
-                                cross_project_challenges.strip()
-                            ),
-                            "leadership_support": leadership_support
-                        }
+                        pm_responses = clean_answers(pm_answers)
 
-                        project_responses = project_widget_data
+                        project_responses = {
+                            project_id: clean_answers(answers)
+                            for project_id, answers in project_widget_data.items()
+                        }
 
                         success, submission_id, message = (
                             submission_service.submit_questionnaire(
@@ -605,6 +606,6 @@ with assessment_tab:
 # ADMIN VIEW
 # ==================================================
 
-with admin_tab:
-
-    display_admin_view()
+if admin_tab is not None:
+    with admin_tab:
+        display_admin_view()
